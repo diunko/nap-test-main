@@ -26,7 +26,7 @@ export interface RouteResult {
   orderId: string;
   gateId: string;
   estimatedTransitMs: number;
-  status: 'queued' | 'hold' | 'rejected';
+  status: 'queued' | 'hold' | 'rejected' | 'express-routed';
 }
 
 // Gate clusters by destination. Each planet has 2-3 gates for redundancy.
@@ -43,13 +43,21 @@ const TRANSIT_MS: Record<string, number> = {
   titan: 4_800_000,   // 80 minutes — Saturn, bring a book
 };
 
+// Express priority gates — dedicated lanes for express/warp-rush orders.
+// These gates are reserved and never accept standard orders.
+const EXPRESS_GATES: Record<string, string> = {
+  mars: 'gate-m-express',
+  europa: 'gate-e-express',
+};
+
 /**
  * Route an order to the best available warp gate.
  *
  * The "best" gate is the one with the shortest queue. If all gates for the
  * destination are full (queue depth > MAX_QUEUE_DEPTH), the order goes on hold.
  *
- * Express and warp-rush orders skip the queue and go to the front.
+ * Express and warp-rush orders get a dedicated gate if available.
+ * This avoids express orders waiting behind 40 standard pizzas.
  */
 export async function routeOrder(
   order: PizzaOrder,
@@ -60,6 +68,26 @@ export async function routeOrder(
   const validation = validateOrder(order);
   if (!validation.valid) {
     return { orderId: order.id, gateId: '', estimatedTransitMs: 0, status: 'rejected' };
+  }
+
+  // Express fast path — dedicated gate, skip the shared queue entirely
+  if (order.priority === 'express' || order.priority === 'warp-rush') {
+    const expressGate = EXPRESS_GATES[order.destination];
+    if (expressGate) {
+      const expressDepth = queue.depth(expressGate);
+      if (expressDepth < 5) {  // Express gates have a much lower cap
+        const position = await queue.enqueue(expressGate, order.id, order.priority);
+        const transitMs = TRANSIT_MS[order.destination] ?? TRANSIT_MS.mars;
+        tracker.startTracking(order.id, expressGate, transitMs);
+        return {
+          orderId: order.id,
+          gateId: expressGate,
+          estimatedTransitMs: transitMs + position * 10_000, // 10s per position — express is faster
+          status: 'express-routed',
+        };
+      }
+      // Express gate full — fall through to standard routing
+    }
   }
 
   const gates = GATE_CLUSTERS[order.destination];
